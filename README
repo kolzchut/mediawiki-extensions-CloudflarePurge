@@ -85,7 +85,7 @@ that becomes the latest is a changed page, which runs a recursive update.
 | `$wgCloudflarePurgeAuthKey` | string | `""` | Legacy auth: global API key |
 | `$wgCloudflarePurgeExtraHosts` | array | `[]` | Additional hostnames to purge (same path/query, different host) |
 | `$wgCloudflarePurgeUseCdnRelay` | bool | `true` | Subscribe to `cdn-url-purges`. Set to `false` to fall back to purging only the edited page. |
-| `$wgCloudflarePurgeMaxUrlsPerBatch` | int | `1000` | Ceiling on URLs per purge call; `0` disables the ceiling |
+| `$wgCloudflarePurgeMaxUrlsPerBatch` | int | `1000` | Ceiling on URLs one purge call sends at once; the rest is queued as `CdnPurgeJob`s (see below). `0` disables the ceiling |
 | `$wgCloudflarePurgeUrlsPerRequest` | int | `100` | URLs per Cloudflare API request |
 | `$wgCloudflarePurgeMaxRetries` | int | `2` | Retries for a *retryable* failure: HTTP 429, 5xx, or a transport error a retry could fix |
 | `$wgCloudflarePurgePreSendBudgetSeconds` | float | `5` | Wall-clock seconds one purge call may spend *before the response is flushed*. `0` removes the bound. Never applies to CLI or post-send job purges. |
@@ -149,9 +149,39 @@ takes the two separately). One URL per page — backlink purges pass
 variants are added — multiplied by one plus the number of extra hosts.
 With one extra host the worst case is **200 URLs, in 2 requests**, per
 call. `$wgCloudflarePurgeMaxUrlsPerBatch` (1000) therefore does not bind in
-normal operation; it is a circuit breaker for a caller that hands over an
-unbounded list, and tripping it is logged at error level because the
-discarded pages will stay stale.
+normal operation. It binds on a caller that hands over an unbounded list:
+`maintenance/purgeList.php` sends everything it reads as one call.
+
+### Over the cap
+
+A call over `$wgCloudflarePurgeMaxUrlsPerBatch` sends the first 1,000 URLs at
+once and queues the rest as core `CdnPurgeJob`s of at most
+`$wgCloudflarePurgeUrlsPerRequest` URLs each, so each job is one API request.
+Nothing is discarded. Until kolzchut/kz-infrastructure#2888 the excess was
+dropped: one `purgeList.php` run on prod lost 3,252 of 4,252 URLs that way
+(kolzchut/kz-infrastructure#2886). The jobs are paced by the job queue; on
+Kol-Zchut `$wgJobBackoffThrottling['cdnPurge'] = 1` keeps them to about one a
+second, under Cloudflare's 1,200 requests per 5 minutes.
+
+The call logs one line at info level:
+
+```
+Cloudflare purge batch over the cap: {deferred} of {total} URLs queued for the job queue in {jobs} job(s)
+```
+
+If the job queue refuses the hand-over, the same line says `DROPPED` at error
+level, and the purge returns failure, because those pages will stay stale for
+a full TTL.
+
+A queued job cannot queue itself again. `CdnPurgeJob::run()` broadcasts its
+URLs on `cdn-url-purges`, so they come back through the same cap. The split
+therefore keeps a page's URLs together: all the URLs that differ only by host
+(the page and its extra-host copies) are sent at once or queued in the same
+job, never split. Such a set re-expands to exactly itself, so a job of at most
+`min($wgCloudflarePurgeUrlsPerRequest, $wgCloudflarePurgeMaxUrlsPerBatch)` URLs
+comes back that size, under the cap, and is sent. If one page's host copies
+alone exceed the cap (more extra hosts than the cap allows), that set is sent
+or queued whole, and still re-expands only to itself.
 
 A widely transcluded template still produces a large *total* fan-out. The
 worst case on the Hebrew main wiki is a template transcluded by 8,289
@@ -387,7 +417,7 @@ The unit suite needs no MediaWiki, no `LocalSettings.php` and no database
 
 ```sh
 composer update          # composer.lock is not committed
-composer phpunit         # 79 tests, ~2.3s
+composer phpunit         # 94 tests, ~2.5s
 composer test            # parallel-lint + phpcs + minus-x
 ```
 

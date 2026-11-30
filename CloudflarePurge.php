@@ -384,17 +384,43 @@ class CloudflarePurge {
 			(int)$config->get( 'CloudflarePurgeUrlsPerRequest' )
 		);
 
-		if ( $set->getDroppedCount() ) {
-			// The cap is a circuit breaker, so tripping it is a real finding:
-			// those pages will stay stale for a full TTL.
-			$logger->error(
-				'Cloudflare purge batch capped: {dropped} of {total} URLs discarded',
-				[
-					'dropped' => $set->getDroppedCount(),
-					'total' => $set->getDroppedCount() + $set->getUrlCount(),
-					'cap' => (int)$config->get( 'CloudflarePurgeMaxUrlsPerBatch' ),
-				]
-			);
+		$deferredOk = true;
+		if ( $set->getDeferredBatches() ) {
+			// Over the cap. The first batch goes now; the rest is handed to
+			// the job queue, which paces it (one cdnPurge job is one API
+			// request), rather than discarded. Until
+			// kolzchut/kz-infrastructure#2888 it was discarded, and every
+			// URL past the cap stayed stale for a full TTL.
+			//
+			// Queued before the send, so that a send which runs long or dies
+			// cannot take the overflow with it.
+			$batches = $set->getDeferredBatches();
+			$deferredOk = static::deferUrlBatches( $batches );
+			$deferredCount = $set->getDeferredCount();
+			$context = [
+				'deferred' => $deferredCount,
+				'total' => $deferredCount + $set->getUrlCount(),
+				'sent' => $set->getUrlCount(),
+				'jobs' => count( $batches ),
+				'cap' => (int)$config->get( 'CloudflarePurgeMaxUrlsPerBatch' ),
+				'firstUrl' => $batches[0][0] ?? '',
+			];
+			if ( $deferredOk ) {
+				// Info, not a finding: the URLs are not lost. The line stays
+				// so a bulk purge can be followed to the jobs it queued.
+				$logger->info(
+					'Cloudflare purge batch over the cap: {deferred} of {total} URLs ' .
+						'queued for the job queue in {jobs} job(s)',
+					$context
+				);
+			} else {
+				// The hand-over failed, so these pages stay stale for a full TTL.
+				$logger->error(
+					'Cloudflare purge batch over the cap: {deferred} of {total} URLs ' .
+						'DROPPED, the job queue refused them',
+					$context
+				);
+			}
 		}
 
 		if ( $set->isEmpty() ) {
@@ -416,9 +442,11 @@ class CloudflarePurge {
 			(float)$config->get( 'CloudflarePurgePreSendBudgetSeconds' ), $logger
 		);
 
-		return static::sendChunks(
+		$sent = static::sendChunks(
 			$chunks, $zoneID, $headers, $retries, $logger, $budget, $set->getUrlCount()
 		);
+
+		return $sent && $deferredOk;
 	}
 
 	/**
@@ -536,6 +564,10 @@ class CloudflarePurge {
 		// exists to prevent, so what the budget did not reach is handed to the
 		// job queue rather than dropped. The job runs in CLI, where the budget
 		// is unlimited, so it gets the full ladder and cannot re-enter here.
+		// Nor can it be split again at the cap: these URLs are part of what
+		// was being sent at once, which CloudflarePurgeUrlSet keeps under the
+		// cap and closed under the extra-host expansion, so re-expanded on
+		// the job runner they are no more than that.
 		$deferred = static::deferUrls( $unsent );
 
 		$logger->error(
@@ -591,16 +623,35 @@ class CloudflarePurge {
 	 * @return bool Whether the hand-over was accepted
 	 */
 	protected static function deferUrls( array $urls ) {
-		if ( !$urls ) {
+		return static::deferUrlBatches( [ $urls ] );
+	}
+
+	/**
+	 * Hand several batches of URLs to the job queue, one CdnPurgeJob each, in
+	 * a single hand-over.
+	 *
+	 * What deferUrls() says about lazyPush() holds here too: on a web request
+	 * true means the hand-over was accepted. In CLI, where a bulk purge such
+	 * as maintenance/purgeList.php runs, lazyPush() pushes at once, so a
+	 * failure to enqueue is caught below and reported as false.
+	 *
+	 * @param string[][] $batches
+	 * @return bool Whether the hand-over was accepted
+	 */
+	protected static function deferUrlBatches( array $batches ) {
+		$batches = array_filter( $batches );
+		if ( !$batches ) {
 			return true;
 		}
 		if ( !class_exists( CdnPurgeJob::class ) ) {
 			return false;
 		}
 		try {
-			MediaWikiServices::getInstance()->getJobQueueGroup()->lazyPush(
-				new CdnPurgeJob( [ 'urls' => array_values( $urls ) ] )
-			);
+			$jobs = [];
+			foreach ( $batches as $urls ) {
+				$jobs[] = new CdnPurgeJob( [ 'urls' => array_values( $urls ) ] );
+			}
+			MediaWikiServices::getInstance()->getJobQueueGroup()->lazyPush( $jobs );
 		} catch ( Throwable $e ) {
 			// Never throw from a purge; see purgeUrls().
 			return false;
