@@ -9,14 +9,22 @@
  * array-backed config and a CloudflarePurgeArrayLogger.
  *
  * request() is replaced by a recorder that always succeeds, so a test can see
- * whether a request was sent at all and with which headers. Everything
- * between the config and the request — the zone and credential checks, the
- * URL set, the chunking, the ladder — is the real code.
+ * whether a request was sent at all and with which headers, and the
+ * JobQueueGroup hand-over in deferUrlBatches() by a recorder that a test can
+ * make fail. Everything between the config and those two — the zone and
+ * credential checks, the URL set, the cap, the chunking, the ladder — is the
+ * real code.
  */
 class CloudflarePurgeConfigProbe extends CloudflarePurge {
 
 	/** @var array[] One [ zoneID, headers, urls ] per request sent */
 	public static $requests = [];
+
+	/** @var string[][] One entry per job handed to the job queue */
+	public static $deferred = [];
+
+	/** @var bool What deferUrlBatches() should report */
+	public static $deferSucceeds = true;
 
 	/** @var array The extension's defaults, as extension.json declares them */
 	private const DEFAULTS = [
@@ -35,6 +43,8 @@ class CloudflarePurgeConfigProbe extends CloudflarePurge {
 
 	public static function reset() {
 		self::$requests = [];
+		self::$deferred = [];
+		self::$deferSucceeds = true;
 	}
 
 	/**
@@ -92,5 +102,17 @@ class CloudflarePurgeConfigProbe extends CloudflarePurge {
 			'curlErrno' => 0,
 			'retryAfter' => null,
 		];
+	}
+
+	/**
+	 * @param string[][] $batches
+	 * @return bool
+	 */
+	protected static function deferUrlBatches( array $batches ) {
+		if ( self::$deferSucceeds ) {
+			array_push( self::$deferred, ...$batches );
+		}
+
+		return self::$deferSucceeds;
 	}
 }
